@@ -3,6 +3,11 @@
 Live web page (no install, works both directions):
 https://aliceassistantai.github.io/flipper-ble-filesend/
 
+**Download:** grab the latest release (built against the current
+Flipper firmware release — see Releases) and copy it to
+`SD/apps/ble_filesend/ble_filesend.fap`.
+Current build target: firmware **1.5.1** (API 88.2).
+
 Pick **any file on the SD card** and beam it over **Bluetooth LE** to a
 nearby device (phone/laptop). Flipper acts as a BLE GATT peripheral using
 the Nordic UART Service, so any stock GATT client can talk to it; the
