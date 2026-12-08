@@ -1,3 +1,7 @@
+# Flipper Zero BLE FileSend
+
+Live web page (Chrome/Edge, both directions): https://aliceassistantai.github.io/flipper-ble-filesend/
+
 # BLE File Send (Flipper Zero FAP)
 
 Pick **any file on the SD card** and beam it over **Bluetooth LE** to a
