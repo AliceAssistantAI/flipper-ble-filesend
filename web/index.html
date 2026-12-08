@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flipper Zero BLE File Transfer</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background:#111; color:#eee;
+         max-width:640px; margin:2rem auto; padding:0 1rem; }
+  h1 { font-size:1.3rem; }
+  button { font-size:1rem; padding:.6rem 1.1rem; margin:.3rem .4rem .3rem 0;
+           border-radius:8px; border:1px solid #555; background:#222; color:#eee; }
+  button:disabled { opacity:.4; }
+  input[type=file] { color:#bbb; font-size:.9rem; margin:.4rem 0; max-width:100%; }
+  #bar { height:14px; background:#222; border-radius:7px; overflow:hidden; margin:.6rem 0; }
+  #fill { height:100%; width:0%; background:#5c9; transition:width .2s; }
+  #status { font-weight:600; min-height:1.4em; }
+  #log { font-family:ui-monospace,monospace; font-size:.8rem; color:#9c9;
+         white-space:pre-wrap; background:#0b0f0b; border-radius:8px;
+         padding:.6rem; max-height:40vh; overflow-y:auto; }
+  .err { color:#f88; } .ok { color:#8f8; }
+</style>
+</head>
+<body>
+<h1>Flipper Zero &harr; this browser over BLE</h1>
+<p>Open this page over <b>http://localhost</b> or <b>https</b> (Web Bluetooth
+requires a secure context). Start <b>BLE FileSend</b> on the Flipper and pick a
+direction there:</p>
+<ul>
+<li><b>Send</b> &mdash; Flipper beams an SD file here: connect, pick a file on the
+    Flipper, press OK, it downloads when the CRC checks out.</li>
+<li><b>Receive</b> &mdash; push a file from here into the Flipper's <code>/ext</code>
+    (SD card): connect, choose a file below, press Send to Flipper.</li>
+</ul>
+
+<button id="scan">1. Connect to Flipper</button>
+<button id="disconnect" disabled>Disconnect</button>
+<div>
+  <input type="file" id="sendFile">
+  <button id="sendBtn" disabled>2. Send file to Flipper</button>
+</div>
+<div id="status">Not connected</div>
+<div id="bar"><div id="fill"></div></div>
+<div id="log"></div>
+
+<script>
+"use strict";
+const NUS = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+
+const $ = id => document.getElementById(id);
+const log = (msg, cls) => {
+  const l = $("log");
+  l.textContent += (cls ? `[${cls}] ` : "") + msg + "\n";
+  l.scrollTop = l.scrollHeight;
+  if (cls) $("status").innerHTML = `<span class="${cls}">${msg}</span>`;
+  else $("status").textContent = msg;
+};
+
+/* ---------- CRC32 (zlib-compatible), chainable ---------- */
+const CRC_T = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+// state form: start 0, feed chunks; the state IS the finalized CRC at any point
+const crcUpd = (state, u8) => {
+  let c = (~state) >>> 0;
+  for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (~c) >>> 0;
+};
+
+/* ---------- transfer state ---------- */
+let device = null, rxChar = null;
+let text = "";                 // partial-line buffer
+let parts = [], size = 0, got = 0, crcState = 0, fname = "received.bin";
+let ackChain = Promise.resolve();
+const enc = new TextEncoder();
+const ack = q => { ackChain = ackChain
+  .then(() => rxChar.writeValue(enc.encode(`A ${q}\n`)))
+  .catch(e => log("ack failed: " + e, "err")); };
+
+const b64ToU8 = s => {
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+};
+const u8ToB64 = u => {
+  let s = ""; const CH = 0x8000;
+  for (let i = 0; i < u.length; i += CH)
+    s += String.fromCharCode.apply(null, u.subarray(i, i + CH));
+  return btoa(s);
+};
+
+/* ---------- send-to-Flipper state ---------- */
+let sending = false;
+let sendCap = 20;               // Flipper tells us the real cap in its first ack
+let pendingAck = null, doneSignal = null;
+
+function handleSendLine(line) {
+  if (line.startsWith("A ")) {
+    const m = line.match(/^A (\d+)(?: m=(\d+))?/);
+    if (m) { if (m[2]) sendCap = +m[2]; if (pendingAck) pendingAck(+m[1]); }
+  } else if (line === "DONE" || line.startsWith("ERR") || line === "ABRT") {
+    if (doneSignal) doneSignal(line);
+  }
+}
+
+function waitAck(seq, ms) {
+  return new Promise((res, rej) => {
+    const t = setTimeout(() => { pendingAck = null;
+      rej(new Error(`no ACK for #${seq} — is the Flipper in Receive mode?`)); }, ms);
+    pendingAck = q => { clearTimeout(t); pendingAck = null;
+      q === seq ? res(q) : rej(new Error(`ack ${q} != ${seq}`)); };
+  });
+}
+
+function waitDone(ms) {
+  return new Promise((res, rej) => {
+    const t = setTimeout(() => { doneSignal = null; rej(new Error("no final status")); }, ms);
+    doneSignal = line => { clearTimeout(t); doneSignal = null; res(line); };
+  });
+}
+
+/* Flipper's framer reassembles across writes, so any line may be split into
+ * cap-sized fragments (a single write must stay under the ATT write limit). */
+async function writeFragments(line, cap) {
+  const bytes = enc.encode(line);
+  for (let i = 0; i < bytes.length; i += cap)
+    await rxChar.writeValue(bytes.subarray(i, Math.min(i + cap, bytes.length)));
+}
+
+function setProgress(frac) { $("fill").style.width = (frac * 100).toFixed(1) + "%"; }
+
+function handleLine(line) {
+  if (sending) return handleSendLine(line);
+  if (line.startsWith("FBS1 ")) {
+    const mN = line.match(/n=(\S+)/), mS = line.match(/s=(\d+)/);
+    try { fname = mN ? decodeURIComponent(mN[1]) : "received.bin"; } catch { fname = "received.bin"; }
+    size = mS ? +mS[1] : 0;
+    parts = []; got = 0; crcState = 0; setProgress(0);
+    log(`receiving ${fname} (${size} bytes)...`);
+    ack(0);
+  } else if (line.startsWith("C ")) {
+    const m = line.match(/^C q=(\d+) d=(\S*)/);
+    if (!m) return;
+    const u = b64ToU8(m[2]);
+    parts.push(u); got += u.length; crcState = crcUpd(crcState, u);
+    if (size) { setProgress(got / size); $("status").textContent =
+        `${fname} — ${got}/${size} (${(got * 100 / size).toFixed(0)}%)`; }
+    ack(+m[1]);
+  } else if (line.startsWith("FBS0 ")) {
+    const m = line.match(/^FBS0 q=(\d+) c=([0-9a-fA-F]{8}) k=(\d+)/);
+    if (!m) return;
+    ack(+m[1]);
+    const want = parseInt(m[2], 16);
+    const have = crcState >>> 0;  // crcUpd already returns the finalized CRC
+    if (have === want) {
+      save();
+      log(`OK  ${fname} — ${got} bytes, CRC ${m[2]} verified`, "ok");
+    } else {
+      log(`CRC MISMATCH got ${have.toString(16)} want ${m[2]} — not saved`, "err");
+    }
+    setProgress(1);
+  } else if (line === "ABRT") {
+    log("transfer aborted by Flipper", "err");
+  }
+}
+
+function save() {
+  const blob = new Blob(parts, { type: "application/octet-stream" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fname.replace(/[^\w.\- ]+/g, "_") || "received.bin";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
+function onRx(ev) {
+  text += new TextDecoder().decode(ev.target.value);
+  let i;
+  while ((i = text.indexOf("\n")) >= 0) {
+    const line = text.slice(0, i).replace(/\r$/, "");
+    text = text.slice(i + 1);
+    if (line) handleLine(line);
+  }
+}
+
+/* ---------- connection ---------- */
+$("scan").onclick = async () => {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "Flipper" }],
+      optionalServices: [NUS],
+    });
+    log("connecting to " + device.name + " ...");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(NUS);
+    rxChar = await svc.getCharacteristic(NUS_RX);
+    const txChar = await svc.getCharacteristic(NUS_TX);
+    await txChar.startNotifications();
+    txChar.addEventListener("characteristicvaluechanged", onRx);
+    device.addEventListener("gattserverdisconnected",
+      () => log("disconnected — press OK on the Flipper screen to retry, or reconnect", "err"));
+    // NOTE: no M <mtu> hint here — Web Bluetooth hides the negotiated MTU,
+    // and the Flipper learns it from the ATT exchange itself.
+    $("scan").disabled = true; $("disconnect").disabled = false;
+    $("sendBtn").disabled = false;
+    log("connected. Flipper in Send mode: pick a file there + OK. Flipper in Receive mode: choose a file above + Send.", "ok");
+  } catch (e) {
+    log(e.message, "err");
+  }
+};
+$("disconnect").onclick = () => { if (device) device.gatt.disconnect(); };
+
+$("sendBtn").onclick = async () => {
+  const f = $("sendFile").files[0];
+  if (!f) return log("choose a file first", "err");
+  if (!rxChar || sending) return;
+  sending = true; $("sendBtn").disabled = true;
+  try {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let name = encodeURIComponent(f.name);
+    if (name.length > 180) name = name.slice(0, 180); // Flipper frames lines at 256 chars
+    const t0 = performance.now();
+
+    await writeFragments(`FBS1 q=0 n=${name} s=${buf.length}\n`, sendCap);
+    await waitAck(0, 8000); // also learns sendCap = Flipper's MTU-3
+
+    let seq = 1, crc = 0, off = 0;
+    while (off < buf.length) {
+      const over = 7 + String(seq).length; // "C q=<n> d=" + "\n"
+      const rawN = Math.max(1, Math.min(Math.floor((Math.floor((sendCap - over) / 4) * 4) / 4) * 3,
+                                        buf.length - off));
+      const chunk = buf.subarray(off, off + rawN);
+      crc = crcUpd(crc, chunk);
+      await writeFragments(`C q=${seq} d=${u8ToB64(chunk)}\n`, sendCap);
+      await waitAck(seq, 8000);
+      off += rawN; seq++;
+      setProgress(buf.length ? off / buf.length : 1);
+      $("status").textContent =
+        `${f.name} — ${off}/${buf.length} (${(off * 100 / buf.length).toFixed(0)}%)`;
+    }
+
+    await writeFragments(
+      `FBS0 q=${seq} c=${(crc >>> 0).toString(16).padStart(8, "0")} k=${seq - 1}\n`, sendCap);
+    const res = await waitDone(8000);
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    if (res === "DONE")
+      log(`OK  ${f.name} → /ext on the Flipper — ${buf.length} bytes, CRC verified there, ${secs}s`, "ok");
+    else
+      throw new Error(res);
+  } catch (e) {
+    log("send failed: " + e.message, "err");
+  } finally {
+    sending = false; pendingAck = null; doneSignal = null;
+    $("sendBtn").disabled = false;
+  }
+};
+
+if ($("sendFile")) $("sendFile").addEventListener("change", () => {
+  const f = $("sendFile").files[0];
+  if (f) log(`ready to send "${f.name}" (${f.size} bytes) — press Send to Flipper while it is in Receive mode`);
+});
+
+if (!("bluetooth" in navigator))
+  log("Web Bluetooth unavailable — use Chrome/Edge on Android, desktop Chrome/Edge, over https or localhost", "err");
+</script>
+</body>
+</html>
